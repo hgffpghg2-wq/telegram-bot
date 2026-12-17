@@ -66,24 +66,28 @@ class Store:
               customer TEXT NOT NULL, package TEXT NOT NULL, quantity INTEGER NOT NULL,
               total INTEGER NOT NULL, payment TEXT NOT NULL, detail TEXT NOT NULL,
               status TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
-              admin_id BIGINT, delivery_codes TEXT, notification_id BIGINT
+              admin_id BIGINT, delivery_codes TEXT, notification_id BIGINT, phone TEXT
             )""")
+            if self.url:
+                self.sql(c, "ALTER TABLE orders ADD COLUMN IF NOT EXISTS phone TEXT")
+            elif "phone" not in {r["name"] for r in self.sql(c, "PRAGMA table_info(orders)").fetchall()}:
+                self.sql(c, "ALTER TABLE orders ADD COLUMN phone TEXT")
             self.sql(c, "CREATE INDEX IF NOT EXISTS orders_user_idx ON orders(user_id, created)")
             self.sql(c, """CREATE TABLE IF NOT EXISTS vouchers (
               code TEXT PRIMARY KEY, package TEXT NOT NULL, order_id TEXT, created TEXT NOT NULL
             )""")
             self.sql(c, "CREATE INDEX IF NOT EXISTS vouchers_package_idx ON vouchers(package, order_id)")
 
-    def create(self, oid, user_id, chat_id, customer, package, qty, payment, detail):
+    def create(self, oid, user_id, chat_id, customer, package, qty, payment, detail, phone=None):
         if package not in PACKAGES or not isinstance(qty, int) or not 1 <= qty <= MAX_QUANTITY:
             raise ValueError("invalid package or quantity")
         if payment not in ("cash", "transfer") or not detail:
             raise ValueError("invalid payment or detail")
         ts=now()
         with self.transaction() as c:
-            cursor=self.sql(c, """INSERT INTO orders(id,user_id,chat_id,customer,package,quantity,total,payment,detail,status,created,updated)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
-              (oid,user_id,chat_id,customer,package,qty,qty*PACKAGES[package][1],payment,detail,"pending",ts,ts))
+            cursor=self.sql(c, """INSERT INTO orders(id,user_id,chat_id,customer,package,quantity,total,payment,detail,status,created,updated,phone)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+              (oid,user_id,chat_id,customer,package,qty,qty*PACKAGES[package][1],payment,detail,"pending",ts,ts,phone))
             return cursor.rowcount == 1
 
     def get(self, oid):
