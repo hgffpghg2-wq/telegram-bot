@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import hmac
 import logging
@@ -82,6 +83,22 @@ async def run_webhook(url, token):
             webhook_ready = False
             await application.stop()
 
+def normalize_phone(value):
+    if not value:
+        return None
+    value = value.strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    value = re.sub(r"[\s()-]", "", value)
+    if re.fullmatch(r"(?:\+964|00964|964)7[0-9]{9}", value):
+        value = "0" + value[-10:]
+    return value if re.fullmatch(r"07[0-9]{9}", value) else None
+
+def payment_photo():
+    try:
+        raw = base64.b64decode(os.getenv("PAYMENT_QR_B64", ""), validate=True)
+        return raw if raw.startswith(b"\x89PNG\r\n\x1a\n") else None
+    except (ValueError, TypeError):
+        return None
+
 def money(value):
     return f"{value:,} دينار"
 
@@ -106,7 +123,10 @@ def order_summary(o, admin=False):
     text=f"طلب #{o['id']}\n{PACKAGES[o['package']][0]}\nالعدد: {o['quantity']}\nالمجموع: {money(o['total'])}\nالدفع: {'نقدي' if o['payment']=='cash' else 'تحويل إلكتروني'}\nالحالة: {STATUS[o['status']]}"
     if admin:
         text+=f"\nالزبون: {o['customer'][:200]}"
-        if o["payment"]=="cash": text+=f"\nالعنوان: {o['detail'][:500]}"
+        if o["payment"]=="cash":
+            text+=f"\nرقم الموبايل: {o.get('phone') or 'غير مسجل (طلب سابق)'}\nالعنوان: {o['detail'][:500]}"
+            if re.fullmatch(r"-?\d+(?:\.\d+)?, -?\d+(?:\.\d+)?", o["detail"]):
+                text+="\nالموقع: https://maps.google.com/?q="+o["detail"].replace(" ","")
     return text
 
 def admin_buttons(o):
@@ -163,10 +183,25 @@ async def buttons(update, context):
         await q.answer(); d["step"]="payment"
         await q.edit_message_text("اختر طريقة الدفع:",reply_markup=kb([Button("💵 نقداً عند الاستلام",callback_data=f"paycash:{d['oid']}")],[Button("💳 تحويل إلكتروني",callback_data=f"paytransfer:{d['oid']}")],[back()])); return
     if len(parts)==2 and parts[0] in ("paycash","paytransfer") and d.get("step")=="payment" and parts[1]==d.get("oid"):
-        await q.answer(); d["payment"]="cash" if parts[0]=="paycash" else "transfer"; d["step"]="detail"
+        await q.answer(); d["payment"]="cash" if parts[0]=="paycash" else "transfer"
         total=money(d["quantity"]*PACKAGES[d["package"]][1])
-        msg=f"المجموع {total}. أرسل عنوانك أو موقعك الجغرافي." if d["payment"]=="cash" else f"المجموع {total}. حوّل إلى {PAYMENT_PHONE} ثم أرسل صورة وصل التحويل هنا. تتم المراجعة يدوياً."
-        await q.edit_message_text(msg,reply_markup=kb([back()])); return
+        if d["payment"]=="cash":
+            d["step"]="phone"
+            await q.edit_message_text(f"المجموع {total}. اكتب رقم موبايلك (07xxxxxxxxx) حتى نتصل بيك عند التوصيل.",reply_markup=kb([back()]))
+        else:
+            d["step"]="detail"
+            photo=payment_photo()
+            if photo:
+                await q.edit_message_text(f"المجموع {total}. امسح رمز الدفع بالصورة التالية من تطبيق سوبر كي، ثم أرسل صورة وصل التحويل. تتم المراجعة يدوياً.",reply_markup=kb([back()]))
+                try:
+                    await q.message.reply_photo(photo=photo,caption=f"المبلغ المطلوب: {total}\nتأكد من اسم المستلم قبل التحويل، ثم أرسل صورة الوصل هنا.")
+                except Exception:
+                    LOG.warning("Payment QR could not be sent")
+                    d["step"]="payment"
+                    await q.message.reply_text("تعذر عرض صورة الدفع، لا تحوّل الآن. أعد اختيار طريقة الدفع.",reply_markup=kb([Button("💵 نقداً عند الاستلام",callback_data=f"paycash:{d['oid']}")],[Button("💳 تحويل إلكتروني",callback_data=f"paytransfer:{d['oid']}")],[back()]))
+            else:
+                await q.edit_message_text(f"المجموع {total}. حوّل إلى {PAYMENT_PHONE} ثم أرسل صورة وصل التحويل هنا. تتم المراجعة يدوياً.",reply_markup=kb([back()]))
+        return
     await q.answer("انتهت صلاحية هذا الزر. ابدأ طلباً جديداً.",show_alert=True)
 
 async def messages(update,context):
@@ -179,12 +214,22 @@ async def messages(update,context):
         d["quantity"]=qty; d["step"]="confirm"
         label,price=PACKAGES[d["package"]]
         await m.reply_text(f"{label}\nالعدد: {qty}\nالمجموع: {money(qty*price)}",reply_markup=kb([Button("✅ تأكيد",callback_data=f"confirm:{d['oid']}")],[back()])); return
+    if d.get("step")=="phone":
+        phone=normalize_phone(m.text)
+        if not phone:
+            await m.reply_text("اكتب رقم موبايل عراقي صحيح يبدأ بـ 07 ويتكون من 11 رقماً."); return
+        d["phone"]=phone
+        d["step"]="detail"
+        await m.reply_text("تمام، هسه أرسل موقعك الجغرافي من تيليغرام أو اكتب العنوان بالتفصيل."); return
     if d.get("step")!="detail":
         await m.reply_text("استخدم /start لطلب جديد أو /orders لعرض طلباتك."); return
     if d["payment"]=="transfer":
         if not m.photo:
             await m.reply_text("أرسل صورة وصل التحويل."); return
         detail=m.photo[-1].file_id
+    elif not d.get("phone"):
+        d["step"]="phone"
+        await m.reply_text("أرسل رقم موبايلك أولاً حتى نتصل بيك عند التوصيل."); return
     elif m.location:
         detail=f"{m.location.latitude}, {m.location.longitude}"
     elif m.text and m.text.strip():
@@ -193,7 +238,7 @@ async def messages(update,context):
         await m.reply_text("أرسل الموقع أو العنوان كتابةً."); return
     u=update.effective_user
     oid=d["oid"]
-    created=store.create(oid,u.id,update.effective_chat.id,u.full_name[:200],d["package"],d["quantity"],d["payment"],detail)
+    created=store.create(oid,u.id,update.effective_chat.id,u.full_name[:200],d["package"],d["quantity"],d["payment"],detail,phone=d.get("phone"))
     d.clear()
     await m.reply_text(f"تم تسجيل طلبك #{oid}. تابع حالته عبر /orders." if created else f"طلبك #{oid} مسجل سابقاً.")
     if created:
