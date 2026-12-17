@@ -1,8 +1,12 @@
+import asyncio
+import hashlib
+import hmac
 import logging
+import signal
 import os
 import re
 import threading
-from flask import Flask
+from flask import Flask, request
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard, Update, BotCommand, MenuButtonCommands
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.error import InvalidToken
@@ -20,12 +24,63 @@ EXPECTED_BOT = os.getenv("BOT_USERNAME", "Fastpaai_bot").lstrip("@").lower()
 app_web = Flask(__name__)
 application = None
 store = None
+webhook_loop = None
+webhook_secret = None
+webhook_ready = False
+app_web.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
 
 @app_web.route("/")
 @app_web.route("/health")
 def health():
-    running = bool(application and application.running and application.updater and application.updater.running)
+    running = bool(application and application.running and (webhook_ready or (application.updater and application.updater.running)))
     return ("Bot running",200) if running else ("Bot not ready",503)
+
+@app_web.post("/telegram/webhook")
+def telegram_webhook():
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not webhook_secret or not hmac.compare_digest(supplied.encode(), webhook_secret.encode()):
+        return ("Forbidden", 403)
+    if not webhook_ready or not webhook_loop or not application or not application.running:
+        return ("Not ready", 503)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("update_id"), int):
+        return ("Invalid update", 400)
+    try:
+        update = Update.de_json(payload, application.bot)
+        future = asyncio.run_coroutine_threadsafe(application.update_queue.put(update), webhook_loop)
+        future.result(timeout=5)
+    except Exception:
+        LOG.warning("Webhook update could not be queued")
+        return ("Retry", 503)
+    return ("OK", 200)
+
+async def run_webhook(url, token):
+    global webhook_loop, webhook_secret, webhook_ready
+    webhook_loop = asyncio.get_running_loop()
+    webhook_secret = hmac.new(token.encode(), b"telegram-webhook-v1", hashlib.sha256).hexdigest()
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        webhook_loop.add_signal_handler(sig, stop.set)
+    async with application:
+        await setup(application)
+        await application.start()
+        try:
+            # Leave the webhook installed on shutdown so inbound requests can wake Render.
+            webhook_ready = True
+            ok = await application.bot.set_webhook(
+                url=url.rstrip("/") + "/telegram/webhook",
+                secret_token=webhook_secret,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                max_connections=1,
+            )
+            if not ok:
+                raise RuntimeError("Webhook registration failed")
+            LOG.info("Telegram webhook registered; listening for updates")
+            await stop.wait()
+        finally:
+            webhook_ready = False
+            await application.stop()
 
 def money(value):
     return f"{value:,} دينار"
@@ -292,7 +347,11 @@ def main():
     application.add_error_handler(on_error)
     threading.Thread(target=lambda: app_web.run(host="0.0.0.0",port=int(os.getenv("PORT","10000")),use_reloader=False),daemon=True).start()
     try:
-        application.run_polling(allowed_updates=Update.ALL_TYPES,bootstrap_retries=0)
+        public_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        if public_url.startswith("https://"):
+            asyncio.run(run_webhook(public_url, token))
+        else:
+            application.run_polling(allowed_updates=Update.ALL_TYPES,bootstrap_retries=0)
     except InvalidToken:
         raise SystemExit("Telegram rejected BOT_TOKEN. Rotate/check the secret in Render.") from None
     except Exception as exc:
