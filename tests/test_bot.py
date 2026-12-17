@@ -52,9 +52,12 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         await main.buttons(self.u,self.ctx)
         self.q.data="paycash:"+oid
         await main.buttons(self.u,self.ctx)
+        msg.text="07700000000"
+        await main.messages(S(message=msg,effective_chat=self.chat,effective_user=self.user),self.ctx)
         msg.text="test address"
         await main.messages(S(message=msg,effective_chat=self.chat,effective_user=self.user),self.ctx)
         self.assertEqual(main.store.get(oid)["total"],245000)
+        self.assertEqual(main.store.get(oid)["phone"],"07700000000")
         self.assertEqual(self.ctx.user_data,{})
     async def test_admin_requires_private_chat(self):
         self.user.id=main.ADMIN_ID; self.chat.type="group"
@@ -88,3 +91,25 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             response=await asyncio.to_thread(post)
             self.assertEqual(response.status_code,200)
             self.assertEqual(queue.get_nowait().update_id,123)
+
+    async def test_phone_normalization(self):
+        self.assertEqual(main.normalize_phone("+964 770 000 0000"), "07700000000")
+        self.assertEqual(main.normalize_phone("٠٧٧٠٠٠٠٠٠٠٠"), "07700000000")
+        self.assertIsNone(main.normalize_phone("12345"))
+        self.assertIsNone(main.normalize_phone("0770000000x"))
+
+    async def test_cash_phone_required(self):
+        self.ctx.user_data.update(step="phone",payment="cash")
+        msg=S(text="invalid",reply_text=AsyncMock(),photo=[],location=None)
+        await main.messages(S(message=msg,effective_chat=self.chat,effective_user=self.user),self.ctx)
+        self.assertEqual(self.ctx.user_data["step"],"phone")
+        self.assertNotIn("phone",self.ctx.user_data)
+
+    async def test_transfer_shows_qr(self):
+        self.ctx.user_data.update(step="payment",oid="A"*16,quantity=1,package="nat_35")
+        self.q.data="paytransfer:"+"A"*16
+        self.q.message.reply_photo=AsyncMock()
+        with patch.object(main,"payment_photo",return_value=b"test-image"):
+            await main.buttons(self.u,self.ctx)
+        self.q.message.reply_photo.assert_awaited_once()
+        self.assertEqual(self.ctx.user_data["step"],"detail")
