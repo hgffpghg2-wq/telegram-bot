@@ -11,7 +11,7 @@ from telegram.ext import (
     filters
 )
 
-TOKEN = os.environ["AAFcya7VZqjCJLtQH6oMMyt wuaiBNtgmZFY"]
+TOKEN = os.environ["BOT_TOKEN"]
 MY_TELEGRAM_ID = 5963495496
 
 # 1. إعداد سيرفر فلاسك البسيط لإبقاء الخدمة تعمل
