@@ -59,3 +59,32 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def test_admin_requires_private_chat(self):
         self.user.id=main.ADMIN_ID; self.chat.type="group"
         self.assertFalse(main.is_admin(self.u))
+
+    async def test_webhook_rejects_invalid_secret(self):
+        with patch.object(main,"webhook_secret","test-secret"):
+            client=main.app_web.test_client()
+            self.assertEqual(client.post("/telegram/webhook",json={"update_id":1}).status_code,403)
+            self.assertEqual(client.post("/telegram/webhook",json={"update_id":1},headers={"X-Telegram-Bot-Api-Secret-Token":"wrong"}).status_code,403)
+
+    async def test_webhook_retries_until_ready(self):
+        with patch.object(main,"webhook_secret","test-secret"), patch.object(main,"webhook_ready",False):
+            result=main.app_web.test_client().post("/telegram/webhook",json={"update_id":1},headers={"X-Telegram-Bot-Api-Secret-Token":"test-secret"})
+            self.assertEqual(result.status_code,503)
+
+    async def test_webhook_health_when_ready(self):
+        with patch.object(main,"application",S(running=True,updater=S(running=False))), patch.object(main,"webhook_ready",True):
+            self.assertEqual(main.app_web.test_client().get("/health").status_code,200)
+
+    async def test_webhook_enqueues_update(self):
+        import asyncio
+        import threading
+        from unittest.mock import Mock
+        loop=asyncio.get_running_loop()
+        queue=asyncio.Queue()
+        fake=S(running=True,bot=Mock(),update_queue=queue)
+        def post():
+            return main.app_web.test_client().post("/telegram/webhook",json={"update_id":123},headers={"X-Telegram-Bot-Api-Secret-Token":"test-secret"})
+        with patch.object(main,"webhook_secret","test-secret"), patch.object(main,"webhook_ready",True), patch.object(main,"webhook_loop",loop), patch.object(main,"application",fake):
+            response=await asyncio.to_thread(post)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(queue.get_nowait().update_id,123)
